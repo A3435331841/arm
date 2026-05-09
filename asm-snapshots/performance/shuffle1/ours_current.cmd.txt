@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/shuffle1/ours_current.s testcases/performance/shuffle1.sy -O1 --experimental-core-ir

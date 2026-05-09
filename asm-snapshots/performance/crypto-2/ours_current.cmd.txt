@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/crypto-2/ours_current.s testcases/performance/crypto-2.sy -O1 --experimental-core-ir

@@ -1,0 +1,1 @@
+aarch64-linux-gnu-gcc -march=armv8-a -x c -include tests/sysy_for_gcc.h asm-snapshots/performance/fft2/gcc_input.c -O3 -S -o asm-snapshots/performance/fft2/gcc_o3.s

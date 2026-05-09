@@ -1,0 +1,1 @@
+aarch64-linux-gnu-gcc -march=armv8-a -x c -include tests/sysy_for_gcc.h asm-snapshots/performance/h-10-02/gcc_input.c -O2 -S -o asm-snapshots/performance/h-10-02/gcc_o2.s

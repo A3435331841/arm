@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/transpose1/ours_current.s testcases/performance/transpose1.sy -O1 --experimental-core-ir

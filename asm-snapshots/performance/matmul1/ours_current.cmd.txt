@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/matmul1/ours_current.s testcases/performance/matmul1.sy -O1 --experimental-core-ir

@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/h-10-02/ours_current.s testcases/performance/h-10-02.sy -O1 --experimental-core-ir

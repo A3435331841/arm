@@ -1,0 +1,19 @@
+asm-snapshots/performance/h-8-01/gcc_input.c: In function ‘main’:
+asm-snapshots/performance/h-8-01/gcc_input.c:78:14: warning: passing argument 1 of ‘getarray’ from incompatible pointer type [-Wincompatible-pointer-types]
+   78 |     getarray(table);
+      |              ^~~~~
+      |              |
+      |              int (*)[1400]
+In file included from <command-line>:
+./tests/sysy_for_gcc.h:5:18: note: expected ‘int *’ but argument is of type ‘int (*)[1400]’
+    5 | int getarray(int a[]);
+      |              ~~~~^~~
+asm-snapshots/performance/h-8-01/gcc_input.c:82:21: warning: passing argument 2 of ‘putarray’ from incompatible pointer type [-Wincompatible-pointer-types]
+   82 |     putarray(n * n, table);
+      |                     ^~~~~
+      |                     |
+      |                     int (*)[1400]
+In file included from <command-line>:
+./tests/sysy_for_gcc.h:8:26: note: expected ‘int *’ but argument is of type ‘int (*)[1400]’
+    8 | void putarray(int n, int a[]);
+      |                      ~~~~^~~

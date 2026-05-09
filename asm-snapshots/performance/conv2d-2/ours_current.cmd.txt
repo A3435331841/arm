@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/conv2d-2/ours_current.s testcases/performance/conv2d-2.sy -O1 --experimental-core-ir

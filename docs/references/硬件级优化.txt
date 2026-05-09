@@ -1,0 +1,1832 @@
+面向 Cortex-A53 的硬件级优化详细设计
+
+---
+一、Cortex-A53 微架构深度分析
+1.1 流水线结构
+Cortex-A53 是 8 级顺序双发射流水线：
+
+Fetch (F1, F2) → Decode (D1, D2, D3) → Issue (I) → Execute (E1, E2, E3) → Writeback (W)
+
+双发射规则：
+┌─────────────┬──────────────────────────────────────┐
+│ Pipe 0      │ 分支、整数ALU、乘法、移位、NEON       │
+│ Pipe 1      │ 整数ALU、Load/Store、NEON             │
+└─────────────┴──────────────────────────────────────┘
+
+同时发射约束：
+✓ ALU(P0) + ALU(P1)
+✓ ALU(P0) + Load(P1)
+✓ ALU(P0) + Store(P1)
+✓ Branch(P0) + ALU(P1)
+✗ Load + Load（只能单发）
+✗ Store + Store（只能单发）
+✗ Branch + Branch
+✗ MUL + MUL
+✗ NEON + NEON（大部分情况）
+1.2 指令延迟表（完整版）
+// ============ 指令延迟数据库 ============
+// 来源：Cortex-A53 Software Optimization Guide (ARM DUI 0931)
+
+struct InstructionLatency {
+    int latency;           // 结果可用延迟（周期）
+    int throughput;        // 吞吐量（指令/周期）
+    bool pipe0;            // 可在 Pipe 0 执行
+    bool pipe1;            // 可在 Pipe 1 执行
+};
+
+class CortexA53LatencyTable {
+public:
+    static InstructionLatency get(AArch64Opcode op) {
+        static const std::map<AArch64Opcode, InstructionLatency> table = {
+            // ===== 整数 ALU =====
+            {ADDw,      {1, 2.0, true, true}},   // 双发射
+            {SUBw,      {1, 2.0, true, true}},
+            {ANDw,      {1, 2.0, true, true}},
+            {ORRw,      {1, 2.0, true, true}},
+            {EORw,      {1, 2.0, true, true}},
+            {LSLw,      {1, 2.0, true, true}},
+            {LSRw,      {1, 2.0, true, true}},
+            {ASRw,      {1, 2.0, true, true}},
+            {MOVw,      {1, 2.0, true, true}},
+            {CMPw,      {1, 2.0, true, true}},
+            
+            // ===== 整数乘法 =====
+            {MULw,      {3, 1.0, true, false}},  // 仅 Pipe 0，结果第3周期可用
+            {MADDw,     {3, 1.0, true, false}},  // 乘加融合，延迟同 MUL
+            {MSUBw,     {3, 1.0, true, false}},  // 乘减融合
+            {SMULLx,    {3, 1.0, true, false}},  // 64位乘法
+            
+            // ===== 整数除法（数据相关！）=====
+            {SDIVw,     {4, 0.25, true, false}}, // 最小4周期，最大20周期
+            {UDIVw,     {4, 0.25, true, false}}, // 吞吐量 = 1条/4周期
+            
+            // ===== Load/Store =====
+            {LDRw,      {3, 1.0, false, true}},  // L1 hit: 3周期
+            {LDRx,      {3, 1.0, false, true}},
+            {LDRs,      {4, 1.0, false, true}},  // 浮点 Load 多1周期
+            {LDRd,      {4, 1.0, false, true}},
+            {LDPw,      {3, 1.0, false, true}},  // Load Pair，延迟同单个 LDR
+            {LDPx,      {3, 1.0, false, true}},
+            {STRw,      {1, 1.0, false, true}},  // Store 延迟指 retire，实际写入异步
+            {STRx,      {1, 1.0, false, true}},
+            {STRs,      {1, 1.0, false, true}},
+            {STRd,      {1, 1.0, false, true}},
+            {STPw,      {1, 1.0, false, true}},
+            {STPx,      {1, 1.0, false, true}},
+            
+            // ===== 浮点 ALU =====
+            {FADDs,     {4, 1.0, true, true}},   // 单精度加法
+            {FSUBs,     {4, 1.0, true, true}},
+            {FADDd,     {4, 1.0, true, true}},   // 双精度加法
+            {FSUBd,     {4, 1.0, true, true}},
+            {FMULs,     {4, 1.0, true, true}},   // 单精度乘法
+            {FMULd,     {4, 1.0, true, true}},
+            {FMADDs,    {6, 1.0, true, true}},   // 乘加融合：6周期！
+            {FMSUBs,    {6, 1.0, true, true}},
+            {FMADDd,    {6, 1.0, true, true}},
+            {FNEGs,     {2, 2.0, true, true}},
+            {FABSs,     {2, 2.0, true, true}},
+            
+            // ===== 浮点除法/平方根 =====
+            {FDIVs,     {14, 0.14, true, false}}, // 单精度除法：14周期
+            {FDIVd,     {29, 0.07, true, false}}, // 双精度除法：29周期！
+            {FSQRTs,    {14, 0.14, true, false}},
+            {FSQRTd,    {29, 0.07, true, false}},
+            
+            // ===== 类型转换 =====
+            {SCVTFs,    {4, 1.0, true, true}},   // int → float
+            {FCVTZSs,   {4, 1.0, true, true}},   // float → int
+            {FMOVws,    {2, 1.0, true, true}},   // GPR ↔ FPR
+            {FMOVsw,    {2, 1.0, true, true}},
+            
+            // ===== 分支 =====
+            {B,         {0, 1.0, true, false}},  // 预测正确：0周期（流水线不停顿）
+            {Bcc,       {0, 1.0, true, false}},  // 预测错误：8周期惩罚
+            {BL,        {0, 1.0, true, false}},
+            {RET,       {0, 1.0, true, false}},
+            {CBZ,       {0, 1.0, true, false}},
+            {CBNZ,      {0, 1.0, true, false}},
+            
+            // ===== 条件选择 =====
+            {CSELw,     {1, 2.0, true, true}},   // 无分支！
+            {CSETw,     {1, 2.0, true, true}},
+            {CSINCw,    {1, 2.0, true, true}},
+            
+            // ===== NEON 向量 ALU =====
+            {NEON_ADDv4i32,  {3, 1.0, true, true}},
+            {NEON_SUBv4i32,  {3, 1.0, true, true}},
+            {NEON_MULv4i32,  {4, 1.0, true, false}}, // 向量乘法慢于标量
+            {NEON_FADDv4f32, {4, 1.0, true, true}},
+            {NEON_FSUBv4f32, {4, 1.0, true, true}},
+            {NEON_FMULv4f32, {4, 1.0, true, true}},
+            
+            // ===== NEON Load/Store =====
+            {NEON_LD1_4s,    {4, 1.0, false, true}}, // 加载4个元素
+            {NEON_ST1_4s,    {1, 1.0, false, true}},
+            
+            // ===== NEON 归约 =====
+            {NEON_ADDVv4i32, {3, 1.0, true, false}}, // 向量归约求和
+            
+            // ===== NEON 其他 =====
+            {NEON_DUPv4i32,  {3, 1.0, true, true}},  // 广播
+            {NEON_MOVIv4i32, {3, 1.0, true, true}},  // 立即数向量
+        };
+        
+        auto it = table.find(op);
+        if (it != table.end()) return it->second;
+        return {1, 1.0, true, true}; // 默认值
+    }
+    
+    // 除法延迟的精确模型（数据相关）
+    static int getSDIVLatency(int dividend, int divisor) {
+        // 实际延迟取决于商的位数
+        // 简化模型：4 + clz(abs(divisor))
+        if (divisor == 0) return 4;
+        int bits = 32 - __builtin_clz(std::abs(divisor));
+        return std::min(4 + bits / 2, 20);
+    }
+};
+1.3 缓存层次结构
+struct CacheConfig {
+    // L1 数据缓存
+    static constexpr int L1D_SIZE = 32 * 1024;      // 32KB
+    static constexpr int L1D_LINE_SIZE = 64;        // 64 字节
+    static constexpr int L1D_WAYS = 4;              // 4路组相联
+    static constexpr int L1D_SETS = L1D_SIZE / (L1D_LINE_SIZE * L1D_WAYS); // 128
+    
+    // L1 指令缓存
+    static constexpr int L1I_SIZE = 32 * 1024;
+    static constexpr int L1I_LINE_SIZE = 64;
+    static constexpr int L1I_WAYS = 2;
+    static constexpr int L1I_SETS = 256;
+    
+    // L2 统一缓存（4核共享）
+    static constexpr int L2_SIZE = 1024 * 1024;     // 1MB
+    static constexpr int L2_LINE_SIZE = 64;
+    static constexpr int L2_WAYS = 16;
+    static constexpr int L2_SETS = 1024;
+    
+    // 访问延迟（周期）
+    static constexpr int L1D_HIT_LATENCY = 3;
+    static constexpr int L1D_MISS_L2_HIT = 10;      // L1 miss, L2 hit
+    static constexpr int L2_MISS_DRAM = 100;        // L2 miss, 访问 DDR4
+    
+    // 预取器
+    static constexpr bool HAS_HARDWARE_PREFETCHER = true;
+    static constexpr int PREFETCH_DISTANCE = 2;     // 提前2个缓存行
+};
+
+---
+二、缓存优化详细实现
+2.1 循环分块（Loop Tiling）
+// ============ 循环分块 Pass ============
+class LoopTilingPass : public Pass {
+public:
+    bool runOnFunction(Function* F) override {
+        LoopAnalysis& LA = getAnalysis<LoopAnalysis>(F);
+        bool changed = false;
+        
+        for (Loop* L : LA.getLoopsInPostorder()) {
+            if (shouldTile(L)) {
+                changed |= tileLoop(L);
+            }
+        }
+        return changed;
+    }
+    
+private:
+    bool shouldTile(Loop* L) {
+        // 仅对嵌套循环且访问大数组的循环分块
+        if (L->subLoops.empty()) return false;
+        if (!hasLargeArrayAccess(L)) return false;
+        return true;
+    }
+    
+    bool hasLargeArrayAccess(Loop* L) {
+        // 检查是否访问大于 L1 缓存的数组
+        for (BasicBlock* BB : L->blocks) {
+            for (Instruction* I : BB->instructions) {
+                if (I->opcode == Instruction::Load || 
+                    I->opcode == Instruction::Store) {
+                    Value* ptr = I->operands[I->opcode == Instruction::Store ? 1 : 0];
+                    if (auto* gep = dyn_cast<Instruction>(ptr)) {
+                        if (gep->opcode == Instruction::GetElementPtr) {
+                            Value* base = gep->operands[0];
+                            if (auto* alloca = dyn_cast<Instruction>(base)) {
+                                if (alloca->opcode == Instruction::Alloca) {
+                                    int size = getAllocaSize(alloca);
+                                    if (size > CacheConfig::L1D_SIZE / 2) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    
+    bool tileLoop(Loop* L) {
+        // 经典矩阵乘法分块示例：
+        // for (i = 0; i < N; i++)
+        //   for (j = 0; j < N; j++)
+        //     for (k = 0; k < N; k++)
+        //       C[i][j] += A[i][k] * B[k][j]
+        //
+        // 分块后：
+        // for (ii = 0; ii < N; ii += TILE)
+        //   for (jj = 0; jj < N; jj += TILE)
+        //     for (kk = 0; kk < N; kk += TILE)
+        //       for (i = ii; i < min(ii+TILE, N); i++)
+        //         for (j = jj; j < min(jj+TILE, N); j++)
+        //           for (k = kk; k < min(kk+TILE, N); k++)
+        //             C[i][j] += A[i][k] * B[k][j]
+        
+        // 计算最优分块大小
+        int tileSize = computeOptimalTileSize(L);
+        
+        // 识别循环嵌套结构
+        Loop* outerLoop = L;
+        Loop* middleLoop = L->subLoops.empty() ? nullptr : L->subLoops[0];
+        Loop* innerLoop = (middleLoop && !middleLoop->subLoops.empty()) 
+                          ? middleLoop->subLoops[0] : nullptr;
+        
+        if (!innerLoop) return false; // 需要至少3层嵌套
+        
+        // 提取归纳变量
+        auto outerIV = getInductionVariable(outerLoop);
+        auto middleIV = getInductionVariable(middleLoop);
+        auto innerIV = getInductionVariable(innerLoop);
+        
+        if (!outerIV || !middleIV || !innerIV) return false;
+        
+        // 创建分块循环
+        IRBuilder builder;
+        
+        // 外层分块循环 (ii)
+        BasicBlock* outerTileHeader = createBB("tile.outer.header");
+        Value* ii = builder.createPhi(MIRType::getI32(), 2);
+        Value* iiCond = builder.createICmp(Instruction::SLT, ii, outerIV->end);
+        builder.createCondBr(iiCond, middleTileHeader, exitBB);
+        
+        // 中层分块循环 (jj)
+        BasicBlock* middleTileHeader = createBB("tile.middle.header");
+        Value* jj = builder.createPhi(MIRType::getI32(), 2);
+        // ... 类似结构
+        
+        // 内层分块循环 (kk)
+        BasicBlock* innerTileHeader = createBB("tile.inner.header");
+        Value* kk = builder.createPhi(MIRType::getI32(), 2);
+        
+        // 原始循环体（i, j, k）嵌套在分块循环内
+        // i 从 ii 到 min(ii+TILE, N)
+        Value* iEnd = builder.createCall(getMinFunction(), 
+                                         {builder.createAdd(ii, getTileSizeConst()),
+                                          outerIV->end});
+        
+        // 克隆原始循环体，替换归纳变量范围
+        cloneLoopWithNewBounds(outerLoop, ii, iEnd);
+        cloneLoopWithNewBounds(middleLoop, jj, jEnd);
+        cloneLoopWithNewBounds(innerLoop, kk, kEnd);
+        
+        return true;
+    }
+    
+    int computeOptimalTileSize(Loop* L) {
+        // 目标：让工作集适配 L1D 缓存
+        // 对于矩阵乘法：3个 TILE×TILE 矩阵块 = 3 * TILE^2 * 4 bytes
+        // 3 * TILE^2 * 4 ≤ L1D_SIZE / 2
+        // TILE ≤ sqrt(L1D_SIZE / 24)
+        
+        int maxTile = std::sqrt(CacheConfig::L1D_SIZE / 24);
+        
+        // 向下取整到2的幂（便于地址计算）
+        int tile = 1;
+        while (tile * 2 <= maxTile) tile *= 2;
+        
+        // Cortex-A53: 推荐 32 或 64
+        return std::min(tile, 64);
+    }
+    
+    struct InductionVariable {
+        Value* phiNode;
+        Value* start;
+        Value* end;
+        Value* step;
+    };
+    
+    InductionVariable* getInductionVariable(Loop* L) {
+        // 从循环头的 Phi 节点中识别归纳变量
+        for (Instruction* phi : L->header->phiNodes) {
+            if (isInductionVariable(phi, L)) {
+                return extractIVInfo(phi, L);
+            }
+        }
+        return nullptr;
+    }
+};
+2.2 循环交换（Loop Interchange）
+class LoopInterchangePass : public Pass {
+public:
+    bool runOnFunction(Function* F) override {
+        LoopAnalysis& LA = getAnalysis<LoopAnalysis>(F);
+        DependenceAnalysis& DA = getAnalysis<DependenceAnalysis>(F);
+        bool changed = false;
+        
+        for (Loop* L : LA.getLoopsInPostorder()) {
+            if (L->subLoops.size() == 1) {
+                Loop* inner = L->subLoops[0];
+                if (shouldInterchange(L, inner, DA)) {
+                    changed |= interchange(L, inner);
+                }
+            }
+        }
+        return changed;
+    }
+    
+private:
+    bool shouldInterchange(Loop* outer, Loop* inner, DependenceAnalysis& DA) {
+        // 检查是否有利于缓存局部性
+        // 例：for(i) for(j) a[j][i] → 应交换为 for(j) for(i) a[j][i]
+        
+        // 1. 合法性检查：无循环携带依赖阻止交换
+        if (!DA.isInterchangeLegal(outer, inner)) return false;
+        
+        // 2. 收益分析：内层循环是否访问非连续内存
+        int outerStride = getMemoryStride(outer);
+        int innerStride = getMemoryStride(inner);
+        
+        // 如果外层循环stride=1，内层stride>1，则交换有益
+        return (outerStride == 1 && innerStride > 1);
+    }
+    
+    int getMemoryStride(Loop* L) {
+        // 分析循环内的数组访问模式
+        // a[i][j] 中，如果 i 是该循环的归纳变量，stride = 列数
+        // 如果 j 是该循环的归纳变量，stride = 1
+        
+        for (BasicBlock* BB : L->blocks) {
+            for (Instruction* I : BB->instructions) {
+                if (I->opcode == Instruction::Load || 
+                    I->opcode == Instruction::Store) {
+                    Value* ptr = I->operands[I->opcode == Instruction::Store ? 1 : 0];
+                    if (auto* gep = dyn_cast<Instruction>(ptr)) {
+                        // 分析 GEP 的索引
+                        // GEP base, 0, i, j → stride(i) = sizeof(row), stride(j) = sizeof(elem)
+                        return analyzeGEPStride(gep, L);
+                    }
+                }
+            }
+        }
+        return -1; // 未知
+    }
+    
+    bool interchange(Loop* outer, Loop* inner) {
+        // 交换两层循环的归纳变量和边界
+        // 实现：重新构建循环结构
+        
+        auto outerIV = getInductionVariable(outer);
+        auto innerIV = getInductionVariable(inner);
+        
+        // 创建新的循环结构
+        IRBuilder builder;
+        
+        // 新外层循环（原内层）
+        BasicBlock* newOuterHeader = createBB("interchanged.outer");
+        Value* newOuterPhi = builder.createPhi(MIRType::getI32(), 2);
+        // 使用原 innerIV 的边界
+        
+        // 新内层循环（原外层）
+        BasicBlock* newInnerHeader = createBB("interchanged.inner");
+        Value* newInnerPhi = builder.createPhi(MIRType::getI32(), 2);
+        // 使用原 outerIV 的边界
+        
+        // 克隆循环体，替换归纳变量
+        cloneLoopBody(inner, newOuterPhi, newInnerPhi);
+        
+        // 删除原循环
+        deleteLoop(outer);
+        
+        return true;
+    }
+};
+2.3 软件预取
+class SoftwarePrefetchPass : public Pass {
+public:
+    bool runOnFunction(Function* F) override {
+        LoopAnalysis& LA = getAnalysis<LoopAnalysis>(F);
+        bool changed = false;
+        
+        for (Loop* L : LA.getLoopsInPostorder()) {
+            if (shouldPrefetch(L)) {
+                changed |= insertPrefetch(L);
+            }
+        }
+        return changed;
+    }
+    
+private:
+    bool shouldPrefetch(Loop* L) {
+        // 仅对访问大数组的简单循环预取
+        if (!L->isSimpleLoop()) return false;
+        if (!hasSequentialArrayAccess(L)) return false;
+        
+        // 循环次数需足够大（预取开销才值得）
+        if (L->tripCount && *L->tripCount < 64) return false;
+        
+        return true;
+    }
+    
+    bool insertPrefetch(Loop* L) {
+        // 在循环体中插入 PRFM 指令
+        // 提前 N 次迭代预取
+        
+        int lookahead = computeLookahead(L);
+        
+        IRBuilder builder;
+        builder.setInsertPoint(L->header->getFirstNonPHI());
+        
+        // 找到数组访问
+        for (BasicBlock* BB : L->blocks) {
+            for (Instruction* I : BB->instructions) {
+                if (I->opcode == Instruction::Load) {
+                    Value* ptr = I->operands[0];
+                    
+                    // 计算提前 lookahead 次迭代的地址
+                    Value* prefetchAddr = computePrefetchAddress(ptr, lookahead, L);
+                    
+                    // 插入预取指令（作为 intrinsic）
+                    Function* prfmFunc = getPrefetchIntrinsic();
+                    builder.createCall(prfmFunc, {prefetchAddr, 
+                                                   getConstant(0), // PLDL1KEEP
+                                                   getConstant(1)}); // target=L1
+                }
+            }
+        }
+        
+        return true;
+    }
+    
+    int computeLookahead(Loop* L) {
+        // 预取距离 = L1 miss 延迟 / 循环体延迟
+        // L1 miss ≈ 10 cycles, 循环体 ≈ 5 cycles → lookahead = 2
+        
+        int loopBodyLatency = estimateLoopBodyLatency(L);
+        int missLatency = CacheConfig::L1D_MISS_L2_HIT;
+        
+        return std::max(1, missLatency / loopBodyLatency);
+    }
+    
+    Value* computePrefetchAddress(Value* basePtr, int lookahead, Loop* L) {
+        // basePtr = a[i], 预取 a[i + lookahead * stride]
+        
+        auto IV = getInductionVariable(L);
+        int stride = getArrayStride(basePtr);
+        
+        IRBuilder builder;
+        Value* offset = builder.createMul(getConstant(lookahead * stride),
+                                          getConstant(4)); // sizeof(int)
+        return builder.createGEP(basePtr, {offset});
+    }
+    
+    Function* getPrefetchIntrinsic() {
+        // 声明 LLVM intrinsic: llvm.prefetch
+        // 或直接生成 AArch64 PRFM 指令（在后端）
+        return module->getOrInsertFunction("llvm.prefetch",
+                                           MIRType::getVoid(),
+                                           MIRType::getPtr(MIRType::getI8()),
+                                           MIRType::getI32(),
+                                           MIRType::getI32(),
+                                           MIRType::getI32());
+    }
+};
+
+---
+三、NEON 向量化详细实现
+3.1 循环向量化（Loop Vectorization）
+class LoopVectorizationPass : public Pass {
+public:
+    bool runOnFunction(Function* F) override {
+        LoopAnalysis& LA = getAnalysis<LoopAnalysis>(F);
+        AliasAnalysis& AA = getAnalysis<AliasAnalysis>(F);
+        bool changed = false;
+        
+        for (Loop* L : LA.getLoopsInPostorder()) {
+            if (canVectorize(L, AA)) {
+                changed |= vectorizeLoop(L, 4); // VF=4 for NEON 128-bit
+            }
+        }
+        return changed;
+    }
+    
+private:
+    bool canVectorize(Loop* L, AliasAnalysis& AA) {
+        // 1. 单 BB 循环（或简单的 if-then-else）
+        if (L->blocks.size() > 3) return false;
+        
+        // 2. 单一归纳变量，步长为1
+        auto IV = getInductionVariable(L);
+        if (!IV || !isConstant(IV->step, 1)) return false;
+        
+        // 3. 无循环携带依赖（除归纳变量外）
+        if (hasLoopCarriedDependence(L, IV->phiNode)) return false;
+        
+        // 4. 内存访问连续（stride-1）
+        if (!hasUnitStrideAccess(L)) return false;
+        
+        // 5. 无函数调用（或仅可向量化的内置函数）
+        if (hasNonVectorizableCall(L)) return false;
+        
+        // 6. 无别名冲突
+        if (!AA.noAliasInLoop(L)) return false;
+        
+        // 7. 循环次数足够大
+        if (L->tripCount && *L->tripCount < 16) return false;
+        
+        return true;
+    }
+    
+    bool vectorizeLoop(Loop* L, int VF) {
+        // VF = Vectorization Factor = 4 (NEON 128-bit / 32-bit)
+        
+        IRBuilder builder;
+        
+        // 1. 创建向量化循环
+        BasicBlock* vecHeader = createBB("vector.loop");
+        BasicBlock* vecBody = createBB("vector.body");
+        BasicBlock* vecLatch = createBB("vector.latch");
+        BasicBlock* scalarLoop = L->header; // 余数循环
+        
+        // 2. 向量化归纳变量
+        // 原: i = 0, 1, 2, 3, ...
+        // 向量化: i = 0, 4, 8, 12, ...
+        Value* vecIV = builder.createPhi(MIRType::getI32(), 2);
+        builder.setInsertPoint(vecHeader);
+        
+        // 3. 向量化循环体
+        builder.setInsertPoint(vecBody);
+        
+        for (Instruction* I : L->body->instructions) {
+            if (I->opcode == Instruction::Load) {
+                // 标量: val = load i32, ptr
+                // 向量: vec = load <4 x i32>, ptr
+3.1 循环向量化（续）
+                // 标量: val = load i32, ptr
+                // 向量: vec = VLOAD4_I32(ptr)
+                Value* ptr = I->operands[0];
+                Value* vecPtr = computeVectorAddress(ptr, vecIV, L);
+                Value* vecVal = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VLOAD4_I32), {vecPtr});
+                scalarToVectorMap[I] = vecVal;
+            }
+            else if (I->opcode == Instruction::Store) {
+                // 标量: store i32 val, ptr
+                // 向量: VSTORE4_I32(vecVal, ptr)
+                Value* val = I->operands[0];
+                Value* ptr = I->operands[1];
+                Value* vecVal = getVectorized(val);
+                Value* vecPtr = computeVectorAddress(ptr, vecIV, L);
+                builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VSTORE4_I32), {vecVal, vecPtr});
+            }
+            else if (I->opcode == Instruction::Add) {
+                Value* lhs = getVectorized(I->operands[0]);
+                Value* rhs = getVectorized(I->operands[1]);
+                Value* vecResult = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VADD4_I32), {lhs, rhs});
+                scalarToVectorMap[I] = vecResult;
+            }
+            else if (I->opcode == Instruction::Mul) {
+                Value* lhs = getVectorized(I->operands[0]);
+                Value* rhs = getVectorized(I->operands[1]);
+                Value* vecResult = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VMUL4_I32), {lhs, rhs});
+                scalarToVectorMap[I] = vecResult;
+            }
+            else if (I->opcode == Instruction::FAdd) {
+                Value* lhs = getVectorized(I->operands[0]);
+                Value* rhs = getVectorized(I->operands[1]);
+                Value* vecResult = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VFADD4_F32), {lhs, rhs});
+                scalarToVectorMap[I] = vecResult;
+            }
+            else if (I->opcode == Instruction::FMul) {
+                Value* lhs = getVectorized(I->operands[0]);
+                Value* rhs = getVectorized(I->operands[1]);
+                Value* vecResult = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VFMUL4_F32), {lhs, rhs});
+                scalarToVectorMap[I] = vecResult;
+            }
+            // ... 其他指令类似
+        }
+        
+        // 4. 向量化循环 latch
+        builder.setInsertPoint(vecLatch);
+        Value* nextVecIV = builder.createAdd(vecIV, getConstant(VF));
+        
+        // 5. 向量化循环退出条件
+        // 原: i < N
+        // 向量化: i < (N - N%VF)  即 i < N & ~(VF-1)
+        Value* tripCount = L->tripCountValue;
+        Value* vecLimit = builder.createAnd(tripCount, 
+                                             getConstant(~(VF - 1)));
+        Value* vecCond = builder.createICmp(Instruction::SLT, 
+                                             nextVecIV, vecLimit);
+        builder.createCondBr(vecCond, vecHeader, scalarPreheader);
+        
+        // 6. 生成余数循环（scalar epilogue）
+        // 处理 N%VF 次剩余迭代
+        BasicBlock* scalarPreheader = createBB("scalar.preheader");
+        builder.setInsertPoint(scalarPreheader);
+        // 余数循环从 vecLimit 开始，到 N 结束
+        // 直接复用原始循环，修改起始值
+        Value* scalarStart = vecLimit;
+        replaceInductionStart(L, scalarStart);
+        
+        return true;
+    }
+    
+    // 处理归约操作
+    bool vectorizeReduction(Loop* L, int VF) {
+        // 模式: sum = 0; for(i=0;i<N;i++) sum += a[i];
+        //
+        // 向量化:
+        // vec_sum = {0, 0, 0, 0}
+        // for (i=0; i<N; i+=4)
+        //     vec_a = VLOAD4(a+i)
+        //     vec_sum = VADD4(vec_sum, vec_a)
+        // sum = ADDV(vec_sum)  // 水平归约
+        // + 余数循环
+        
+        // 识别归约变量
+        ReductionInfo* redInfo = findReduction(L);
+        if (!redInfo) return false;
+        
+        IRBuilder builder;
+        
+        // 创建向量累加器 Phi
+        Value* vecAccum = builder.createCall(
+            getIntrinsic(VectorIntrinsic::VMOV_ZERO_4I32), {});
+        
+        // 向量化循环体
+        Value* vecLoad = builder.createCall(
+            getIntrinsic(VectorIntrinsic::VLOAD4_I32), {arrayPtr});
+        
+        Value* newVecAccum;
+        switch (redInfo->op) {
+            case Instruction::Add:
+                newVecAccum = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VADD4_I32), 
+                    {vecAccum, vecLoad});
+                break;
+            case Instruction::Mul:
+                newVecAccum = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VMUL4_I32), 
+                    {vecAccum, vecLoad});
+                break;
+            // FAdd, FMul 类似
+        }
+        
+        // 循环结束后水平归约
+        BasicBlock* exitBB = createBB("reduction.exit");
+        builder.setInsertPoint(exitBB);
+        Value* finalSum = builder.createCall(
+            getIntrinsic(VectorIntrinsic::VREDUCE_ADD_I32), {newVecAccum});
+        
+        // 加上余数循环的标量累加
+        // ...
+        
+        return true;
+    }
+    
+    Value* getVectorized(Value* scalar) {
+        if (auto it = scalarToVectorMap.find(scalar); it != scalarToVectorMap.end()) {
+            return it->second;
+        }
+        // 标量常量 → 广播为向量
+        if (auto* C = dyn_cast<Constant>(scalar)) {
+            IRBuilder builder;
+            return builder.createCall(
+                getIntrinsic(VectorIntrinsic::VDUP_I32), {scalar});
+        }
+        // 循环不变量 → 广播
+        return broadcastScalar(scalar);
+    }
+    
+    Value* computeVectorAddress(Value* scalarPtr, Value* vecIV, Loop* L) {
+        // 原始地址: base + i * stride
+        // 向量地址: base + vecIV * stride
+        // 对于 stride=1 的连续访问，直接用 base + vecIV
+        IRBuilder builder;
+        Value* base = getBasePointer(scalarPtr);
+        Value* offset = builder.createMul(vecIV, getConstant(4)); // sizeof(i32)
+        return builder.createGEP(base, {offset});
+    }
+    
+    struct ReductionInfo {
+        Value* phiNode;          // 循环头的 Phi
+        Value* initValue;        // 初始值（通常为0或1）
+        Instruction::OpCode op;  // 归约操作（Add, Mul, FAdd, FMul）
+        Value* arrayLoad;        // 被归约的数组加载
+    };
+    
+    ReductionInfo* findReduction(Loop* L) {
+        // 在循环头的 Phi 中寻找归约模式：
+        // %sum.phi = phi [%init, preheader], [%sum.next, latch]
+        // %load = load a[i]
+        // %sum.next = add %sum.phi, %load
+        
+        for (Instruction* phi : L->header->phiNodes) {
+            Value* incomingFromLatch = getIncomingFromLatch(phi, L);
+            if (auto* binOp = dyn_cast<Instruction>(incomingFromLatch)) {
+                if (isReductionOp(binOp->opcode)) {
+                    if (binOp->operands[0] == phi || binOp->operands[1] == phi) {
+                        auto* info = new ReductionInfo();
+                        info->phiNode = phi;
+                        info->initValue = getIncomingFromPreheader(phi, L);
+                        info->op = binOp->opcode;
+                        info->arrayLoad = (binOp->operands[0] == phi) 
+                                          ? binOp->operands[1] 
+                                          : binOp->operands[0];
+                        return info;
+                    }
+                }
+            }
+        }
+        return nullptr;
+    }
+    
+    std::map<Value*, Value*> scalarToVectorMap;
+};
+3.2 SLP 向量化（Superword Level Parallelism）
+class SLPVectorizationPass : public Pass {
+public:
+    bool runOnFunction(Function* F) override {
+        bool changed = false;
+        for (BasicBlock* BB : F->basicBlocks) {
+            changed |= vectorizeBlock(BB);
+        }
+        return changed;
+    }
+    
+private:
+    bool vectorizeBlock(BasicBlock* BB) {
+        // 寻找可向量化的指令组（seed pairs）
+        std::vector<SLPTree*> trees;
+        
+        // 从 Store 指令开始，向上构建 SLP 树
+        std::vector<Instruction*> stores;
+        for (Instruction* I : BB->instructions) {
+            if (I->opcode == Instruction::Store) {
+                stores.push_back(I);
+            }
+        }
+        
+        // 寻找连续地址的 Store 组
+        for (int i = 0; i + 3 < stores.size(); i++) {
+            if (areConsecutiveStores(stores[i], stores[i+1], 
+                                     stores[i+2], stores[i+3])) {
+                SLPTree* tree = buildSLPTree(
+                    {stores[i], stores[i+1], stores[i+2], stores[i+3]});
+                if (tree && isProfitable(tree)) {
+                    trees.push_back(tree);
+                }
+            }
+        }
+        
+        // 向量化所有可盈利的 SLP 树
+        bool changed = false;
+        for (SLPTree* tree : trees) {
+            changed |= vectorizeSLPTree(tree);
+        }
+        return changed;
+    }
+    
+    struct SLPNode {
+        std::vector<Instruction*> scalars; // 4条同构指令
+        std::vector<SLPNode*> operands;    // 操作数子树
+        bool needsGather;                  // 是否需要 gather（非连续）
+    };
+    
+    struct SLPTree {
+        SLPNode* root;
+        int cost;       // 向量化成本
+        int scalarCost; // 标量成本
+    };
+    
+    SLPTree* buildSLPTree(std::vector<Instruction*> seeds) {
+        // 自底向上递归构建
+        SLPNode* root = new SLPNode();
+        root->scalars = seeds;
+        
+        // 检查同构性：4条指令必须是相同 opcode
+        if (!areIsomorphic(seeds)) return nullptr;
+        
+        // 递归处理操作数
+        int numOperands = seeds[0]->operands.size();
+        for (int op = 0; op < numOperands; op++) {
+            std::vector<Instruction*> operandGroup;
+            for (auto* I : seeds) {
+                if (auto* opInst = dyn_cast<Instruction>(I->operands[op])) {
+                    operandGroup.push_back(opInst);
+                } else {
+                    // 操作数不是指令（常量或参数）→ 需要 gather
+                    SLPNode* gatherNode = new SLPNode();
+                    gatherNode->needsGather = true;
+                    root->operands.push_back(gatherNode);
+                    goto nextOperand;
+                }
+            }
+            
+            if (areIsomorphic(operandGroup)) {
+                SLPNode* child = buildSLPTreeRecursive(operandGroup);
+                root->operands.push_back(child);
+            } else {
+                SLPNode* gatherNode = new SLPNode();
+                gatherNode->scalars = {};
+                gatherNode->needsGather = true;
+                root->operands.push_back(gatherNode);
+            }
+            nextOperand:;
+        }
+        
+        SLPTree* tree = new SLPTree();
+        tree->root = root;
+        tree->cost = computeVectorCost(root);
+        tree->scalarCost = computeScalarCost(root);
+        return tree;
+    }
+    
+    bool isProfitable(SLPTree* tree) {
+        // 向量化有利 = 向量成本 < 标量成本
+        return tree->cost < tree->scalarCost;
+    }
+    
+    bool vectorizeSLPTree(SLPTree* tree) {
+        // 后序遍历 SLP 树，自底向上生成向量指令
+        return vectorizeNode(tree->root);
+    }
+    
+    bool vectorizeNode(SLPNode* node) {
+        if (node->needsGather) {
+            // 需要 gather：用 DUP 或 INS 构建向量
+            emitGather(node);
+            return true;
+        }
+        
+        // 先向量化子节点
+        for (SLPNode* child : node->operands) {
+            vectorizeNode(child);
+        }
+        
+        // 生成向量指令
+        IRBuilder builder;
+        Instruction* representative = node->scalars[0];
+        
+        switch (representative->opcode) {
+            case Instruction::Load: {
+                // 4个连续 Load → LD1 {Vt.4S}, [Xn]
+                Value* basePtr = node->scalars[0]->operands[0];
+                Value* vecVal = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VLOAD4_I32), {basePtr});
+                nodeToVector[node] = vecVal;
+                break;
+            }
+            case Instruction::Store: {
+                // 4个连续 Store → ST1 {Vt.4S}, [Xn]
+                Value* vecVal = nodeToVector[node->operands[0]];
+                Value* basePtr = node->scalars[0]->operands[1];
+                builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VSTORE4_I32), {vecVal, basePtr});
+                break;
+            }
+            case Instruction::Add: {
+                Value* lhs = nodeToVector[node->operands[0]];
+                Value* rhs = nodeToVector[node->operands[1]];
+                Value* result = builder.createCall(
+                    getIntrinsic(VectorIntrinsic::VADD4_I32), {lhs, rhs});
+                nodeToVector[node] = result;
+                break;
+            }
+            // Mul, FAdd, FSub, FMul 类似...
+        }
+        
+        // 删除原始标量指令
+        for (Instruction* I : node->scalars) {
+            I->eraseFromParent();
+        }
+        
+        return true;
+    }
+    
+    bool areConsecutiveStores(Instruction* s0, Instruction* s1,
+                              Instruction* s2, Instruction* s3) {
+        // 检查4个 Store 的目标地址是否连续
+        // s0: store val0, base+0
+        // s1: store val1, base+4
+        // s2: store val2, base+8
+        // s3: store val3, base+12
+        
+        Value* base0 = getBaseAndOffset(s0->operands[1]).first;
+        int off0 = getBaseAndOffset(s0->operands[1]).second;
+        Value* base1 = getBaseAndOffset(s1->operands[1]).first;
+        int off1 = getBaseAndOffset(s1->operands[1]).second;
+        Value* base2 = getBaseAndOffset(s2->operands[1]).first;
+        int off2 = getBaseAndOffset(s2->operands[1]).second;
+        Value* base3 = getBaseAndOffset(s3->operands[1]).first;
+        int off3 = getBaseAndOffset(s3->operands[1]).second;
+        
+        return (base0 == base1 && base1 == base2 && base2 == base3 &&
+                off1 == off0 + 4 && off2 == off0 + 8 && off3 == off0 + 12);
+    }
+    
+    std::map<SLPNode*, Value*> nodeToVector;
+};
+
+---
+四、指令调度详细实现
+class PostRAInstructionScheduler : public Pass {
+public:
+    void runOnMachineFunction(MachineFunction* MF) {
+        for (MachineBasicBlock* MBB : MF->blocks) {
+            scheduleBlock(MBB);
+        }
+    }
+    
+private:
+    struct SchedNode {
+        MachineInstr* MI;
+        int latency;
+        int earliestStart;     // ASAP 时间
+        int latestStart;       // ALAP 时间
+        int priority;          // 调度优先级
+        bool scheduled;
+        
+        // 依赖
+        std::vector<int> preds;     // 前驱节点索引
+        std::vector<int> succs;     // 后继节点索引
+        std::vector<int> predLatency; // 对应前驱的延迟
+    };
+    
+    void scheduleBlock(MachineBasicBlock* MBB) {
+        if (MBB->instructions.size() <= 2) return;
+        
+        // 1. 构建依赖 DAG
+        std::vector<SchedNode> nodes;
+        buildDependencyDAG(MBB, nodes);
+        
+        // 2. 计算优先级（关键路径长度）
+        computePriorities(nodes);
+        
+        // 3. 列表调度
+        std::vector<MachineInstr*> schedule = listSchedule(nodes);
+        
+        // 4. 重排指令
+        reorderInstructions(MBB, schedule);
+    }
+    
+    void buildDependencyDAG(MachineBasicBlock* MBB, std::vector<SchedNode>& nodes) {
+        // 三种依赖：
+        // 1. RAW (Read After Write): 真数据依赖
+        // 2. WAR (Write After Read): 反依赖
+        // 3. WAW (Write After Write): 输出依赖
+        
+        // 寄存器最后定义/使用位置
+        std::map<AArch64Reg, int> lastDef;   // reg → 最后定义该 reg 的节点
+        std::map<AArch64Reg, std::vector<int>> lastUses; // reg → 最后使用该 reg 的节点列表
+        
+        // 内存依赖（保守：所有 Store-Load, Store-Store, Load-Store 有序）
+        int lastStore = -1;
+        std::vector<int> lastLoads;
+        
+        int idx = 0;
+        for (MachineInstr* MI : MBB->instructions) {
+            SchedNode node;
+            node.MI = MI;
+            node.latency = CortexA53LatencyTable::get(MI->opcode).latency;
+            node.scheduled = false;
+            
+            // 分析操作数
+            for (auto& op : MI->operands) {
+                if (op.kind == MachineOperand::PhysReg) {
+                    if (op.isDef) {
+                        // WAW 依赖
+                        if (lastDef.count(op.physReg)) {
+                            addEdge(nodes, lastDef[op.physReg], idx, 1);
+                        }
+                        // WAR 依赖
+                        if (lastUses.count(op.physReg)) {
+                            for (int u : lastUses[op.physReg]) {
+                                addEdge(nodes, u, idx, 0); // 延迟0
+                            }
+                            lastUses[op.physReg].clear();
+                        }
+                        lastDef[op.physReg] = idx;
+                    } else {
+                        // RAW 依赖
+                        if (lastDef.count(op.physReg)) {
+                            int defNode = lastDef[op.physReg];
+                            int lat = nodes[defNode].latency;
+                            addEdge(nodes, defNode, idx, lat);
+                        }
+                        lastUses[op.physReg].push_back(idx);
+                    }
+                }
+            }
+            
+            // 内存依赖
+            if (isStore(MI)) {
+                // Store 依赖于之前所有 Load 和 Store
+                for (int l : lastLoads) {
+                    addEdge(nodes, l, idx, 0);
+                }
+                if (lastStore >= 0) {
+                    addEdge(nodes, lastStore, idx, 0);
+                }
+                lastStore = idx;
+                lastLoads.clear();
+            } else if (isLoad(MI)) {
+                // Load 依赖于之前的 Store
+                if (lastStore >= 0) {
+                    addEdge(nodes, lastStore, idx, nodes[lastStore].latency);
+                }
+                lastLoads.push_back(idx);
+            }
+            
+            nodes.push_back(node);
+            idx++;
+        }
+    }
+    
+    void computePriorities(std::vector<SchedNode>& nodes) {
+        // 优先级 = 从该节点到 DAG 出口的最长路径（关键路径长度）
+        // 后序遍历计算
+        
+        for (int i = nodes.size() - 1; i >= 0; i--) {
+            int maxSuccPath = 0;
+            for (int s : nodes[i].succs) {
+                int pathLen = nodes[s].priority + nodes[i].latency;
+                maxSuccPath = std::max(maxSuccPath, pathLen);
+            }
+            nodes[i].priority = maxSuccPath;
+        }
+    }
+    
+    std::vector<MachineInstr*> listSchedule(std::vector<SchedNode>& nodes) {
+        std::vector<MachineInstr*> schedule;
+        
+        // 就绪队列（按优先级排序）
+        auto cmp = [&](int a, int b) { 
+            return nodes[a].priority < nodes[b].priority; 
+        };
+        std::priority_queue<int, std::vector<int>, decltype(cmp)> readyQueue(cmp);
+        
+        // 初始化：无前驱的节点入队
+        std::vector<int> inDegree(nodes.size(), 0);
+        for (int i = 0; i < nodes.size(); i++) {
+            inDegree[i] = nodes[i].preds.size();
+            if (inDegree[i] == 0) {
+                readyQueue.push(i);
+            }
+        }
+        
+        // 模拟双发射
+        int cycle = 0;
+        std::vector<std::pair<int, int>> inFlight; // (node, 完成周期)
+        
+        while (!readyQueue.empty() || !inFlight.empty()) {
+            // 释放已完成的指令
+            auto it = inFlight.begin();
+            while (it != inFlight.end()) {
+                if (it->second <= cycle) {
+                    // 释放后继
+                    for (int s : nodes[it->first].succs) {
+                        inDegree[s]--;
+                        if (inDegree[s] == 0) {
+                            readyQueue.push(s);
+                        }
+                    }
+                    it = inFlight.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            
+            if (readyQueue.empty()) {
+                cycle++;
+                continue;
+            }
+            
+            // 尝试双发射
+            int issued = 0;
+            bool pipe0Used = false, pipe1Used = false;
+            
+            std::vector<int> toIssue;
+            std::priority_queue<int, std::vector<int>, decltype(cmp)> tempQueue(cmp);
+            
+            while (!readyQueue.empty() && issued < 2) {
+                int nodeIdx = readyQueue.top();
+                readyQueue.pop();
+                
+                auto latInfo = CortexA53LatencyTable::get(nodes[nodeIdx].MI->opcode);
+                
+                bool canIssue = false;
+                if (!pipe0Used && latInfo.pipe0) {
+                    pipe0Used = true;
+                    canIssue = true;
+                } else if (!pipe1Used && latInfo.pipe1) {
+                    pipe1Used = true;
+                    canIssue = true;
+                }
+                
+                if (canIssue) {
+                    toIssue.push_back(nodeIdx);
+                    issued++;
+                } else {
+                    tempQueue.push(nodeIdx);
+                }
+            }
+            
+            // 放回未发射的
+            while (!tempQueue.empty()) {
+                readyQueue.push(tempQueue.top());
+                tempQueue.pop();
+            }
+            
+            for (int n : toIssue) {
+                schedule.push_back(nodes[n].MI);
+                nodes[n].scheduled = true;
+                inFlight.push_back({n, cycle + nodes[n].latency});
+            }
+            
+            if (issued == 0) cycle++;
+            else cycle++;
+        }
+        
+        return schedule;
+    }
+    
+    void addEdge(std::vector<SchedNode>& nodes, int from, int to, int latency) {
+        nodes[from].succs.push_back(to);
+        nodes[to].preds.push_back(from);
+        nodes[to].predLatency.push_back(latency);
+    }
+};
+
+---
+五、分支预测优化
+class BranchPredictionOptPass : public Pass {
+public:
+    void runOnMachineFunction(MachineFunction* MF) {
+        // Cortex-A53 分支预测器特性：
+        // - 256-entry BTB (Branch Target Buffer)
+        // - 2-bit 饱和计数器
+        // - 分支预测错误惩罚：8 周期
+        // - 间接分支预测较弱
+        
+        for (MachineBasicBlock* MBB : MF->blocks) {
+            optimizeBranches(MBB);
+        }
+        
+        // 基本块布局优化
+        layoutBlocks(MF);
+    }
+    
+private:
+    void optimizeBranches(MachineBasicBlock* MBB) {
+        MachineInstr* terminator = MBB->getTerminator();
+        if (!terminator) return;
+        
+        // 1. 将小 if-else 转为条件选择（消除分支）
+        convertToCSelect(MBB);
+        
+        // 2. 循环出口分支：确保循环继续是 fall-through
+        //    while 循环的条件分支应该让"继续循环"为 not-taken (fall-through)
+        //    因为循环体执行频率高，fall-through 路径更快
+        optimizeLoopBranch(MBB);
+    }
+    
+    void convertToCSelect(MachineBasicBlock* MBB) {
+        // 模式：
+        //   CMP Wn, Wm
+        //   B.cc then_bb
+        //   MOV Wd, Wa        // else: x = a
+        //   B merge_bb
+        // then_bb:
+        //   MOV Wd, Wb        // then: x = b
+        // merge_bb:
+        //   ...use Wd...
+        //
+        // 转换为：
+        //   CMP Wn, Wm
+        //   CSEL Wd, Wb, Wa, cc
+        
+        // 条件：then/else 块各只有一条 MOV 指令
+        MachineInstr* branch = MBB->getTerminator();
+        if (branch->opcode != MachineInstr::Bcc) return;
+        
+        MachineBasicBlock* thenBB = branch->operands[0].mbb;
+        MachineBasicBlock* elseBB = getNextBlock(MBB);
+        
+        if (!isSingleMov(thenBB) || !isSingleMov(elseBB)) return;
+        if (thenBB->successors.size() != 1 || elseBB->successors.size() != 1) return;
+        if (thenBB->successors[0] != elseBB->successors[0]) return;
+        
+        MachineBasicBlock* mergeBB = thenBB->successors[0];
+        
+        // 获取 MOV 的源和目标
+        MachineInstr* thenMov = getFirstNonLabel(thenBB);
+        MachineInstr* elseMov = getFirstNonLabel(elseBB);
+        
+        if (thenMov->operands[0].physReg != elseMov->operands[0].physReg) return;
+        
+        // 生成 CSEL
+        MachineInstr* csel = new MachineInstr();
+        csel->opcode = MachineInstr::CSELw;
+        csel->operands = {
+            {MachineOperand::PhysReg, thenMov->operands[0].physReg, true},  // Rd (def)
+            {MachineOperand::PhysReg, thenMov->operands[1].physReg, false}, // Rn (then)
+            {MachineOperand::PhysReg, elseMov->
+            {MachineOperand::PhysReg, elseMov->operands[1].physReg, false}, // Rm (else)
+            {MachineOperand::CondCode, branch->condCode, false}             // cc
+        };
+        
+        // 替换分支为 CSEL
+        MBB->removeTerminator();
+        MBB->addInstruction(csel);
+        MBB->addInstruction(createBranch(mergeBB)); // 无条件跳转到 merge
+        
+        // 删除 then/else 块
+        thenBB->eraseFromParent();
+        elseBB->eraseFromParent();
+    }
+    
+    void optimizeLoopBranch(MachineBasicBlock* MBB) {
+        // 循环尾部的条件分支：
+        // 原始：B.ne loop_header  (taken = 继续循环)
+        //       B exit            (fall-through = 退出)
+        //
+        // 优化后：B.eq exit       (taken = 退出，不常发生)
+        //         B loop_header   (fall-through = 继续循环)
+        //
+        // 但更好的做法是让 loop_header 紧跟 latch，这样继续循环是 fall-through
+        
+        MachineInstr* term = MBB->getTerminator();
+        if (!term || term->opcode != MachineInstr::Bcc) return;
+        
+        // 检查是否是循环 latch
+        MachineBasicBlock* target = term->operands[0].mbb;
+        if (!isLoopHeader(target)) return;
+        
+        // 确保循环头紧跟在 latch 后面（布局阶段处理）
+        MBB->setLayoutSuccessor(target);
+    }
+    
+    void layoutBlocks(MachineFunction* MF) {
+        // 基本块布局策略：
+        // 1. 热路径连续排列（减少 taken branch）
+        // 2. 循环体紧凑排列
+        // 3. 冷代码（错误处理、unlikely 分支）放到函数末尾
+        
+        // 使用 profile 信息或静态启发式
+        std::vector<MachineBasicBlock*> layout;
+        std::set<MachineBasicBlock*> placed;
+        
+        // BFS 按照边权重排列
+        std::queue<MachineBasicBlock*> worklist;
+        worklist.push(MF->entryBlock);
+        
+        while (!worklist.empty()) {
+            MachineBasicBlock* MBB = worklist.front();
+            worklist.pop();
+            
+            if (placed.count(MBB)) continue;
+            placed.insert(MBB);
+            layout.push_back(MBB);
+            
+            // 优先放置 fall-through 后继
+            MachineBasicBlock* fallThrough = getFallThroughSuccessor(MBB);
+            if (fallThrough && !placed.count(fallThrough)) {
+                worklist.push(fallThrough);
+            }
+            
+            // 其他后继
+            for (MachineBasicBlock* succ : MBB->successors) {
+                if (!placed.count(succ)) {
+                    worklist.push(succ);
+                }
+            }
+        }
+        
+        // 冷代码移到末尾
+        std::vector<MachineBasicBlock*> coldBlocks;
+        for (auto it = layout.begin(); it != layout.end();) {
+            if (isColdBlock(*it)) {
+                coldBlocks.push_back(*it);
+                it = layout.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        layout.insert(layout.end(), coldBlocks.begin(), coldBlocks.end());
+        
+        MF->setBlockLayout(layout);
+    }
+    
+    MachineBasicBlock* getFallThroughSuccessor(MachineBasicBlock* MBB) {
+        MachineInstr* term = MBB->getTerminator();
+        if (!term) return nullptr;
+        
+        if (term->opcode == MachineInstr::Bcc) {
+            // 条件分支：fall-through 是"不跳转"的后继
+            MachineBasicBlock* taken = term->operands[0].mbb;
+            for (MachineBasicBlock* succ : MBB->successors) {
+                if (succ != taken) return succ;
+            }
+        }
+        return nullptr;
+    }
+    
+    bool isColdBlock(MachineBasicBlock* MBB) {
+        // 启发式判断冷代码：
+        // 1. 包含 unreachable / abort / panic 调用
+        // 2. 只有一个前驱且前驱的分支有 unlikely 标注
+        // 3. 错误处理代码（名字包含 "error", "fail"）
+        
+        for (MachineInstr* MI : MBB->instructions) {
+            if (MI->opcode == MachineInstr::BL) {
+                std::string callee = MI->operands[0].symbol;
+                if (callee == "abort" || callee == "exit" || 
+                    callee == "__assert_fail" || callee == "panic") {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    
+    bool isSingleMov(MachineBasicBlock* MBB) {
+        int count = 0;
+        for (MachineInstr* MI : MBB->instructions) {
+            if (MI->opcode == MachineInstr::Label) continue;
+            if (MI->opcode == MachineInstr::B) continue;
+            count++;
+        }
+        return count == 1;
+    }
+};
+
+---
+六、寄存器分配优化（面向 Cortex-A53）
+class CortexA53RegAllocOptPass : public Pass {
+public:
+    void runOnMachineFunction(MachineFunction* MF) {
+        // Cortex-A53 寄存器文件：
+        // - 31 个通用寄存器 (X0-X30)
+        // - 32 个 NEON/FP 寄存器 (V0-V31)
+        // - 特殊：X29=FP, X30=LR, X31=SP/ZR
+        
+        // 调用约定 (AAPCS64):
+        // - X0-X7: 参数/返回值（caller-saved）
+        // - X8: 间接返回地址
+        // - X9-X15: 临时（caller-saved）
+        // - X16-X17: IP0/IP1（linker scratch）
+        // - X18: 平台寄存器（保留）
+        // - X19-X28: callee-saved
+        // - V0-V7: FP 参数/返回值（caller-saved）
+        // - V8-V15: callee-saved（仅低64位）
+        // - V16-V31: caller-saved
+        
+        for (MachineBasicBlock* MBB : MF->blocks) {
+            // 1. 消除不必要的 MOV（寄存器合并）
+            coalesceRegisters(MBB);
+            
+            // 2. 利用 LDP/STP 合并相邻的 Load/Store
+            mergeLoadStore(MBB);
+            
+            // 3. 减少寄存器压力（rematerialization）
+            rematerialize(MBB);
+        }
+    }
+    
+private:
+    void coalesceRegisters(MachineBasicBlock* MBB) {
+        // 消除 MOV Xd, Xs 当 Xd 和 Xs 的生命周期不冲突时
+        for (auto it = MBB->instructions.begin(); it != MBB->instructions.end();) {
+            MachineInstr* MI = *it;
+            if (MI->opcode == MachineInstr::MOVr && 
+                MI->operands[0].physReg != MI->operands[1].physReg) {
+                
+                AArch64Reg dst = MI->operands[0].physReg;
+                AArch64Reg src = MI->operands[1].physReg;
+                
+                // 检查是否可以将 dst 的所有使用替换为 src
+                if (canCoalesce(dst, src, MI, MBB)) {
+                    replaceAllUses(dst, src, MBB, MI);
+                    it = MBB->instructions.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+    
+    void mergeLoadStore(MachineBasicBlock* MBB) {
+        // Cortex-A53 的 LDP/STP 吞吐量与单个 LDR/STR 相同
+        // 但节省了一条指令的 fetch/decode 带宽
+        
+        // 寻找相邻地址的 LDR/STR 对
+        for (auto it = MBB->instructions.begin(); it != MBB->instructions.end(); ++it) {
+            MachineInstr* MI = *it;
+            if (MI->opcode != MachineInstr::LDRw && 
+                MI->opcode != MachineInstr::LDRx &&
+                MI->opcode != MachineInstr::STRw &&
+                MI->opcode != MachineInstr::STRx) continue;
+            
+            // 向后搜索可合并的指令（窗口大小=8）
+            auto jt = std::next(it);
+            int window = 0;
+            while (jt != MBB->instructions.end() && window < 8) {
+                MachineInstr* MJ = *jt;
+                
+                if (canMergeLoadStore(MI, MJ)) {
+                    // 合并为 LDP/STP
+                    MachineInstr* merged = createPairInstr(MI, MJ);
+                    *it = merged;
+                    jt = MBB->instructions.erase(jt);
+                    break;
+                }
+                
+                // 如果有依赖则停止搜索
+                if (hasHazard(MI, MJ)) break;
+                
+                ++jt;
+                ++window;
+            }
+        }
+    }
+    
+    bool canMergeLoadStore(MachineInstr* MI, MachineInstr* MJ) {
+        // 条件：
+        // 1. 相同类型（都是 LDR 或都是 STR）
+        // 2. 相同宽度（都是 w 或都是 x）
+        // 3. 地址相邻（offset 差 = 数据宽度）
+        // 4. 基址寄存器相同
+        // 5. LDP/STP 的 offset 在合法范围内
+        
+        if (MI->opcode != MJ->opcode) return false;
+        
+        AArch64Reg base1 = MI->operands[1].physReg; // [base, #offset]
+        int offset1 = MI->operands[2].imm;
+        AArch64Reg base2 = MJ->operands[1].physReg;
+        int offset2 = MJ->operands[2].imm;
+        
+        if (base1 != base2) return false;
+        
+        int dataSize = (MI->opcode == MachineInstr::LDRx || 
+                        MI->opcode == MachineInstr::STRx) ? 8 : 4;
+        
+        // 相邻检查
+        if (offset2 != offset1 + dataSize && offset1 != offset2 + dataSize) 
+            return false;
+        
+        // LDP/STP offset 范围：[-256, 252] for 32-bit, [-512, 504] for 64-bit
+        int pairOffset = std::min(offset1, offset2);
+        int maxOffset = (dataSize == 8) ? 504 : 252;
+        int minOffset = (dataSize == 8) ? -512 : -256;
+        if (pairOffset < minOffset || pairOffset > maxOffset) return false;
+        
+        return true;
+    }
+    
+    MachineInstr* createPairInstr(MachineInstr* MI, MachineInstr* MJ) {
+        MachineInstr* pair = new MachineInstr();
+        
+        // 确保 offset 小的在前
+        if (MI->operands[2].imm > MJ->operands[2].imm) std::swap(MI, MJ);
+        
+        if (MI->opcode == MachineInstr::LDRw) {
+            pair->opcode = MachineInstr::LDPw;
+        } else if (MI->opcode == MachineInstr::LDRx) {
+            pair->opcode = MachineInstr::LDPx;
+        } else if (MI->opcode == MachineInstr::STRw) {
+            pair->opcode = MachineInstr::STPw;
+        } else {
+            pair->opcode = MachineInstr::STPx;
+        }
+        
+        // LDP Rt1, Rt2, [Xn, #imm]
+        pair->operands = {
+            MI->operands[0],  // Rt1
+            MJ->operands[0],  // Rt2
+            MI->operands[1],  // Xn (base)
+            MI->operands[2]   // #imm (smaller offset)
+        };
+        
+        return pair;
+    }
+    
+    void rematerialize(MachineBasicBlock* MBB) {
+        // 当寄存器压力高时，重新计算廉价值而非 spill
+        // 适合重新计算的：
+        // - 常量加载（MOVZ/MOVK）
+        // - 地址计算（ADD Xd, Xn, #imm）
+        // - 简单 ALU（ADD, SUB with immediate）
+        
+        // 计算每个点的寄存器压力
+        LivenessAnalysis liveness(MBB);
+        
+        for (auto it = MBB->instructions.begin(); it != MBB->instructions.end(); ++it) {
+            int pressure = liveness.getPressureAt(*it);
+            
+            // Cortex-A53: 31 个 GPR，但实际可用约 20 个（去掉 SP, FP, LR, 平台寄存器等）
+            if (pressure > 18) {
+                // 寻找可重新计算的值
+                for (AArch64Reg reg : liveness.getLiveRegsAt(*it)) {
+                    MachineInstr* defInstr = getDefiningInstr(reg, MBB);
+                    if (defInstr && isRematerializable(defInstr)) {
+                        // 在使用点前重新计算，释放寄存器
+                        MachineInstr* remat = defInstr->clone();
+                        MBB->insertBefore(it, remat);
+                        // 缩短原始定义的生命周期
+                    }
+                }
+            }
+        }
+    }
+    
+    bool isRematerializable(MachineInstr* MI) {
+        switch (MI->opcode) {
+            case MachineInstr::MOVZw:
+            case MachineInstr::MOVZx:
+            case MachineInstr::MOVNw:
+            case MachineInstr::MOVNx:
+            case MachineInstr::ADDi:   // ADD Xd, Xn, #imm
+            case MachineInstr::SUBi:
+            case MachineInstr::ADRP:   // 页地址
+            case MachineInstr::ADDrr:  // 当操作数仍然可用时
+                return true;
+            default:
+                return false;
+        }
+    }
+};
+
+---
+七、乘除法强度削减（面向 Cortex-A53 延迟）
+class MulDivStrengthReductionPass : public Pass {
+public:
+    bool runOnFunction(Function* F) override {
+        bool changed = false;
+        for (BasicBlock* BB : F->basicBlocks) {
+            for (auto it = BB->instructions.begin(); it != BB->instructions.end(); ++it) {
+                Instruction* I = *it;
+                if (I->opcode == Instruction::Mul) {
+                    changed |= optimizeMul(I);
+                } else if (I->opcode == Instruction::SDiv || 
+                           I->opcode == Instruction::UDiv) {
+                    changed |= optimizeDiv(I);
+                } else if (I->opcode == Instruction::SRem || 
+                           I->opcode == Instruction::URem) {
+                    changed |= optimizeRem(I);
+                }
+            }
+        }
+        return changed;
+    }
+    
+private:
+    bool optimizeMul(Instruction* I) {
+        // MUL 在 Cortex-A53 上延迟 3 周期
+        // 某些情况可以用 1 周期的 shift+add 替代
+        
+        Value* lhs = I->operands[0];
+        Value* rhs = I->operands[1];
+        
+        int64_t constVal;
+        Value* variable;
+        if (isConstant(rhs, constVal)) {
+            variable = lhs;
+        } else if (isConstant(lhs, constVal)) {
+            variable = rhs;
+        } else {
+            return false;
+        }
+        
+        IRBuilder builder(I);
+        Value* result = nullptr;
+        
+        if (constVal == 0) {
+            result = getConstant(0);
+        } else if (constVal == 1) {
+            result = variable;
+        } else if (constVal == -1) {
+            result = builder.createNeg(variable);
+        } else if (isPowerOf2(constVal)) {
+            // x * 2^n → x << n (1 周期 vs 3 周期)
+            int shift = __builtin_ctzll(constVal);
+            result = builder.createShl(variable, getConstant(shift));
+        } else if (isPowerOf2(constVal - 1)) {
+            // x * (2^n + 1) → (x << n) + x (2 周期 vs 3 周期)
+            int shift = __builtin_ctzll(constVal - 1);
+            Value* shifted = builder.createShl(variable, getConstant(shift));
+            result = builder.createAdd(shifted, variable);
+        } else if (isPowerOf2(constVal + 1)) {
+            // x * (2^n - 1) → (x << n) - x (2 周期 vs 3 周期)
+            int shift = __builtin_ctzll(constVal + 1);
+            Value* shifted = builder.createShl(variable, getConstant(shift));
+            result = builder.createSub(shifted, variable);
+        } else if (popcount(constVal) == 2) {
+            // x * (2^a + 2^b) → (x << a) + (x << b) (3 周期，但可流水线)
+            int a = __builtin_ctzll(constVal);
+            int b = __builtin_ctzll(constVal & (constVal - 1));
+            // 仅当 a 和 b 差距不大时才值得（否则 MUL 更好）
+            Value* shiftA = builder.createShl(variable, getConstant(a));
+            Value* shiftB = builder.createShl(variable, getConstant(b));
+            result = builder.createAdd(shiftA, shiftB);
+        }
+        // AArch64 特有：MADD 可以做 Rd = Ra + Rn * Rm
+        // 如果 MUL 结果被 ADD 使用，可以融合为 MADD（后端 peephole 处理）
+        
+        if (result) {
+            I->replaceAllUsesWith(result);
+            I->eraseFromParent();
+            return true;
+        }
+        return false;
+    }
+    
+    bool optimizeDiv(Instruction* I) {
+        // SDIV/UDIV 在 Cortex-A53 上延迟 4-20 周期！
+        // 常量除法可以用乘法逆元替代
+        
+        Value* dividend = I->operands[0];
+        Value* divisor = I->operands[1];
+        
+        int64_t constDiv;
+        if (!isConstant(divisor, constDiv) || constDiv == 0) return false;
+        
+        IRBuilder builder(I);
+        Value* result = nullptr;
+        
+        if (constDiv == 1) {
+            result = dividend;
+        } else if (constDiv == -1 && I->opcode == Instruction::SDiv) {
+            result = builder.createNeg(dividend);
+        } else if (isPowerOf2(std::abs(constDiv))) {
+            // x / 2^n
+            int shift = __builtin_ctzll(std::abs(constDiv));
+            
+            if (I->opcode == Instruction::UDiv) {
+                // 无符号：直接右移
+                result = builder.createLShr(dividend, getConstant(shift));
+            } else {
+                // 有符号：需要处理负数向零舍入
+                // x / 2^n = (x + (x >> 31) >>> (32-n)) >> n
+                // 或者用 AArch64 的 ASR + ADD 序列
+                Value* signBit = builder.createAShr(dividend, getConstant(31));
+                Value* bias = builder.createLShr(signBit, getConstant(32 - shift));
+                Value* biased = builder.createAdd(dividend, bias);
+                result = builder.createAShr(biased, getConstant(shift));
+            }
+            
+            if (constDiv < 0) {
+                result = builder.createNeg(result);
+            }
+        } else {
+            // 通用常量除法：乘法逆元
+            // x / d ≈ (x * magic) >> shift
+            // 这将 4-20 周期的 SDIV 替换为 3 周期的 MUL + 1 周期的 ASR = 4 周期
+            // 但 MUL 可以流水线化，SDIV 不行！
+            
+            auto [magic, shift, needsAdd] = computeMagicNumber(constDiv, 32);
+            
+            if (I->opcode == Instruction::UDiv) {
+                // q = (uint64_t(x) * magic) >> 32 >> shift
+                Value* mulHi = builder.createCall(
+                    getIntrinsic(Intrinsic::UMULH), {dividend, getConstant(magic)});
+                
+                if (needsAdd) {
+                    // 需要额外的加法修正
+                    Value* sub = builder.createSub(dividend, mulHi);
+                    Value* half = builder.createLShr(sub, getConstant(1));
+                    Value* add = builder.createAdd(half, mulHi);
+                    result = builder.createLShr(add, getConstant(shift - 1));
+                } else {
+                    result = builder.createLShr(mulHi, getConstant(shift));
+                }
+            } else {
+                // 有符号除法
+                Value* mulHi = builder.createCall(
+                    getIntrinsic(Intrinsic::SMULH), {dividend, getConstant(magic)});
+                
+                if (needsAdd) {
+                    mulHi = builder.createAdd(mulHi, dividend);
+                }
+                
+                Value* shifted = builder.createAShr(mulHi, getConstant(shift));
+                // 修正负数：加上符号位
+                Value* signBit = builder.createLShr(shifted, getConstant(31));
+                result = builder.createAdd(shifted, signBit);
+                
+                if (constDiv < 0) {
+                    result = builder.createNeg(result);
+                }
+            }
+        }
+        
+        if (result) {
+            I->replaceAllUsesWith(result);
+            I->eraseFromParent();
+            return true;
+        }
+        return false;
+    }
+    
+    bool optimizeRem(Instruction* I) {
+        // x % d = x - (x / d) * d
+        // 如果 d 是 2 的幂：x % 2^n = x & (2^n - 1) (无符号)
+        
+        Value* dividend = I->operands[0];
+        Value* divisor = I->operands[1];
+        
+        int64_t constDiv;
+        if (!isConstant(divisor, constDiv) || constDiv == 0) return false;
+        
+        IRBuilder builder(I);
+        Value* result = nullptr;
+        
+        if (isPowerOf2(std::abs(constDiv))) {
+            int mask = std::abs(constDiv) - 1;
+            
+            if (I->opcode == Instruction::URem) {
+                result = builder.createAnd(dividend, getConstant(mask));
+            } else {
+                // 有符号取模：保持符号
+                // x % 2^n = x - ((x >> (n-1)) & ~(2^n - 1)) & (2^n - 1)
+                // 简化：用 SDIV 的结果反推
+                int shift = __builtin_ctzll(std::abs(constDiv));
+                Value* signBit = builder.createAShr(dividend, getConstant(31));
+                Value* bias = builder.createLShr(signBit, getConstant(32 - shift));
+                Value* biased = builder.createAdd(dividend, bias);
+                Value* quotient = builder.createAShr(biased, getConstant(shift));
+                Value* product = builder.createShl(quotient, getConstant(shift));
+                result = builder.createSub(dividend, product);
+            }
+        }
+        
+        if (result) {
+            I->replaceAllUsesWith(result);
+            I->eraseFromParent();
+            return true;
+        }
+        return false;
+    }
+    
+    struct MagicNumber {
+        uint64_t magic;
+        int shift;
+        bool needsAdd;
+    };
+    
+    MagicNumber computeMagicNumber(int64_t divisor, int bitWidth) {
+        // Hacker's Delight 算法
+        // 计算 magic number 使得 (x * magic) >> (32 + shift) = x / divisor
+        
+        uint64_t ad = std::abs(divisor);
+        uint64_t t = (1ULL << (bitWidth - 1)) + (divisor < 0 ? 1 : 0);
+        uint64_t anc = t - 1 - (t % ad);
+        
+        int p = bitWidth - 1;
+        uint64_t q1 = (1ULL << p) / anc;
+        uint64_t r1 = (1ULL << p) - q1 * anc;
+        uint64_t q2 = (1ULL << p) / ad;
+        uint64_t r2 = (1ULL << p) - q2 * ad;
+        
+        uint64_t delta;
+        do {
+            p++;
+            q1 *= 2;
+            r1 *= 2;
+            if (r1 >= anc) { q1++; r1 -= anc; }
+            q2 *= 2;
+            r2 *= 2;
+            if (r2 >= ad) { q2++; r2 -= ad; }
+            delta = ad - r2;
+        } while (q1 < delta || (q1 == delta && r1 == 0));
+        
+        MagicNumber result;
+        result.magic = q2 + 1;
+        result.shift = p - bitWidth;
+        result.needsAdd = false;
+        
+        if (result.magic >= (1ULL << (bitWidth - 1))) {
+            result.needsAdd = true;
+            result.magic -= (1ULL << bitWidth);
+        }
+        
+        return result;
+    }
+};

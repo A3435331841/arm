@@ -1,0 +1,68 @@
+                  PASS performance/01_mm1.sy run=13345.5ms o2=5793.8ms ratio=2.3034
+                  PASS performance/01_mm2.sy run=10380.2ms o2=5755.8ms ratio=1.8034
+                  PASS performance/01_mm3.sy run=9206.3ms o2=5736.6ms ratio=1.6048
+                  PASS performance/03_sort1.sy run=3206.3ms o2=2437.7ms ratio=1.3153
+                  PASS performance/03_sort2.sy run=335.2ms o2=147.4ms ratio=2.2738
+                  PASS performance/03_sort3.sy run=600.0ms o2=304.5ms ratio=1.9706
+                  PASS performance/conv2d-1.sy run=1077.0ms o2=838.8ms ratio=1.2840
+                  PASS performance/conv2d-2.sy run=353.5ms o2=287.9ms ratio=1.2277
+                  PASS performance/conv2d-3.sy run=198.6ms o2=127.6ms ratio=1.5563
+                  PASS performance/crc1.sy run=139.9ms o2=38.0ms ratio=3.6820
+                  PASS performance/crc2.sy run=71.4ms o2=34.9ms ratio=2.0448
+                  PASS performance/crc3.sy run=128.7ms o2=35.7ms ratio=3.6021
+                  PASS performance/crypto-1.sy run=259.4ms o2=130.6ms ratio=1.9864
+                  PASS performance/crypto-2.sy run=223.9ms o2=107.2ms ratio=2.0892
+                  PASS performance/crypto-3.sy run=198.7ms o2=73.5ms ratio=2.7035
+                  PASS performance/fft0.sy run=459.7ms o2=7150.5ms ratio=0.0643
+                  PASS performance/fft1.sy run=890.0ms o2=13930.2ms ratio=0.0639
+                  PASS performance/fft2.sy run=93.7ms o2=84.0ms ratio=1.1165
+                  PASS performance/h-1-01.sy run=32031.9ms o2=33087.9ms ratio=0.9681
+                  PASS performance/h-1-02.sy run=2688.2ms o2=3322.5ms ratio=0.8091
+                  PASS performance/h-1-03.sy run=14660.3ms o2=14907.2ms ratio=0.9834
+                  PASS performance/h-10-01.sy run=126.4ms o2=81.5ms ratio=1.5503
+                  PASS performance/h-10-02.sy run=175.6ms o2=150.8ms ratio=1.1638
+                  PASS performance/h-10-03.sy run=294.7ms o2=232.3ms ratio=1.2684
+                  PASS performance/h-4-01.sy run=2532.3ms o2=1771.6ms ratio=1.4294
+                  PASS performance/h-4-02.sy run=8288.5ms o2=5266.9ms ratio=1.5737
+                  PASS performance/h-4-03.sy run=14173.5ms o2=9560.9ms ratio=1.4825
+                  PASS performance/h-5-01.sy run=3381.6ms o2=5044.1ms ratio=0.6704
+                  PASS performance/h-5-02.sy run=3658.8ms o2=4679.2ms ratio=0.7819
+                  PASS performance/h-5-03.sy run=3408.9ms o2=6019.1ms ratio=0.5663
+                  PASS performance/h-8-01.sy run=5438.6ms o2=6311.9ms ratio=0.8616
+                  PASS performance/h-8-02.sy run=5380.3ms o2=5878.8ms ratio=0.9152
+                  PASS performance/h-8-03.sy run=5424.0ms o2=5232.7ms ratio=1.0366
+                  PASS performance/h-9-01.sy run=87.6ms o2=41.3ms ratio=2.1196
+                  PASS performance/h-9-02.sy run=79.0ms o2=49.9ms ratio=1.5833
+                  PASS performance/h-9-03.sy run=76.4ms o2=49.3ms ratio=1.5502
+                  PASS performance/huffman-01.sy run=12807.4ms o2=57634.8ms ratio=0.2222
+                  PASS performance/huffman-02.sy run=12737.0ms o2=57245.9ms ratio=0.2225
+                  PASS performance/huffman-03.sy run=14566.6ms o2=57164.6ms ratio=0.2548
+                  PASS performance/knapsack_naive-1.sy run=1686.2ms o2=2034.0ms ratio=0.8290
+                  PASS performance/knapsack_naive-2.sy run=1714.6ms o2=1580.0ms ratio=1.0851
+                  PASS performance/knapsack_naive-3.sy run=1841.0ms o2=1466.4ms ratio=1.2554
+                  PASS performance/many_mat_cal-1.sy run=13538.3ms o2=46801.2ms ratio=0.2893
+                  PASS performance/many_mat_cal-2.sy run=13885.7ms o2=47467.7ms ratio=0.2925
+                  PASS performance/many_mat_cal-3.sy run=11974.0ms o2=47077.0ms ratio=0.2544
+                  PASS performance/matmul1.sy run=12181.4ms o2=12962.3ms ratio=0.9398
+                  PASS performance/matmul2.sy run=11789.9ms o2=12725.5ms ratio=0.9265
+                  PASS performance/matmul3.sy run=10264.2ms o2=12021.5ms ratio=0.8538
+                  PASS performance/optimization_scheduling1.sy run=93.5ms o2=42.1ms ratio=2.2213
+                  PASS performance/optimization_scheduling2.sy run=70.5ms o2=38.2ms ratio=1.8425
+                  PASS performance/optimization_scheduling3.sy run=63.9ms o2=45.6ms ratio=1.4013
+                  PASS performance/shuffle0.sy run=3114.0ms o2=3012.5ms ratio=1.0337
+                  PASS performance/shuffle1.sy run=4804.8ms o2=5592.5ms ratio=0.8592
+                  PASS performance/shuffle2.sy run=552.5ms o2=606.6ms ratio=0.9109
+                  PASS performance/sl1.sy run=3206.0ms o2=5077.6ms ratio=0.6314
+                  PASS performance/sl2.sy run=1160.7ms o2=2250.1ms ratio=0.5158
+                  PASS performance/sl3.sy run=661.1ms o2=639.0ms ratio=1.0346
+                  PASS performance/transpose0.sy run=1583.1ms o2=1689.5ms ratio=0.9370
+                  PASS performance/transpose1.sy run=2611.2ms o2=2662.1ms ratio=0.9809
+                  PASS performance/transpose2.sy run=3427.9ms o2=3634.7ms ratio=0.9431
+
+Result: 60/60 passed in 779.1s
+Total compile_ms: 10159.3
+Total link_ms: 463085.2
+Total run_ms: 283410.1
+Comparable vs O2: 60/60
+Geomean relative score: 101.98
+Reports: build/full-runs/20260508_171805/performance_report.csv build/full-runs/20260508_171805/performance_report.md

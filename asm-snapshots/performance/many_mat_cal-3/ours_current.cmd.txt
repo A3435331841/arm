@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/many_mat_cal-3/ours_current.s testcases/performance/many_mat_cal-3.sy -O1 --experimental-core-ir

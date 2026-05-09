@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/knapsack_naive-1/ours_current.s testcases/performance/knapsack_naive-1.sy -O1 --experimental-core-ir

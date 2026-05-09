@@ -1,0 +1,53 @@
+# ---- build products ----
+build/CMakeFiles/
+build/CMakeCache.txt
+build/cmake_install.cmake
+build/Makefile
+build/*.dir/
+build/_deps/
+build/Testing/
+build/compile_commands.json
+build/compiler
+build/compiler.exe
+build/*.o
+build/*.obj
+build/*.a
+build/*.lib
+build/*.exe
+build/*.pdb
+build/*.ilk
+
+# ---- build experiment dumps (never want these in git) ----
+build/tmp-*/
+build/spot_*/
+build/seq*/
+build/check*/
+build/*/tmp-*/
+build/*/spot_*/
+build/*/seq*/
+build/*/check*/
+
+# keep report directories explicitly
+!build/o2-baseline/
+!build/perf-vs-o2/
+!build/full-runs/
+!build/o2-baseline/**
+!build/perf-vs-o2/**
+!build/full-runs/**
+
+# ---- editor / OS ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# ---- python ----
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ---- misc compile outputs stashed outside build/ ----
+*.s.tmp
+*.obj

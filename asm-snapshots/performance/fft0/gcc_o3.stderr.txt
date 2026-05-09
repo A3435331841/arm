@@ -1,0 +1,6 @@
+asm-snapshots/performance/fft0/gcc_input.c:23:5: warning: conflicting types for built-in function ‘memmove’; expected ‘void *(void *, const void *, long unsigned int)’ [-Wbuiltin-declaration-mismatch]
+   23 | int memmove(int dst[], int dst_pos, int src[], int len){
+      |     ^~~~~~~
+asm-snapshots/performance/fft0/gcc_input.c:1:1: note: ‘memmove’ is declared in header ‘<string.h>’
+  +++ |+#include <string.h>
+    1 | #define mod 998244353

@@ -1,0 +1,10 @@
+asm-snapshots/performance/h-5-01/gcc_input.c: In function ‘main’:
+asm-snapshots/performance/h-5-01/gcc_input.c:64:12: warning: passing argument 1 of ‘getarray’ from incompatible pointer type [-Wincompatible-pointer-types]
+   64 |   getarray(A);
+      |            ^
+      |            |
+      |            int (*)[1400]
+In file included from <command-line>:
+./tests/sysy_for_gcc.h:5:18: note: expected ‘int *’ but argument is of type ‘int (*)[1400]’
+    5 | int getarray(int a[]);
+      |              ~~~~^~~

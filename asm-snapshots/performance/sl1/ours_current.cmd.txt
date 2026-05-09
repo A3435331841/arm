@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/sl1/ours_current.s testcases/performance/sl1.sy -O1 --experimental-core-ir

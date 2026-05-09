@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/optimization_scheduling3/ours_current.s testcases/performance/optimization_scheduling3.sy -O1 --experimental-core-ir

@@ -1,0 +1,1 @@
+build/compiler -S -o asm-snapshots/performance/crc2/ours_current.s testcases/performance/crc2.sy -O1 --experimental-core-ir
