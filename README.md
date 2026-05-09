@@ -1,141 +1,134 @@
 # compiler2026-arm
 
-SysY2026 preliminary ARM track project scaffold.
+2026 年全国大学生计算机系统能力大赛 · 编译系统设计赛 · **ARM 赛道**实现。
 
-Target:
+- 源语言：SysY2026 初赛（SysY2022 语法）
+- 目标架构：AArch64（Armv8-A），官方评测用 QEMU 用户态
+- 实现语言：C++17
 
-- Source language: SysY2026 preliminary round, currently SysY2022 grammar.
-- Target assembly: 64-bit AArch64, Armv8-A.
-- Required compiler command:
+## 最新成绩
 
-```bash
-compiler -S -o testcase.s testcase.sy
-compiler -S -o testcase.s testcase.sy -O1
-```
+以 `build/perf-vs-o2/20260508_213500_generic2.md`（2026-05-08 21:35）为事实基线：
 
-## Current State
+| 维度 | 数据 |
+| --- | --- |
+| 功能样例 | 通过中（最新 full-run 60/60，见 `build/full-runs/20260508_171805/`） |
+| 性能样例 | **60 / 60 通过** |
+| 相对 gcc -O2 的几何平均得分 | **135.99** |
+| 本次 wall time | 97.3 s |
 
-Phase 1 is implemented. Phase 2 has enabled the CoreIR `-O1` path, basic
-optimization passes, a CoreIR AArch64 backend, and performance/O2 comparison
-tools. This directory is a clean ARM project, intentionally separate from
-`../compiler2026-riscv` so the verified RISC-V baseline is not polluted.
+顶梁柱：`huffman-01/02/03` score 450+、`many_mat_cal-1/2/3` score 444–451、`fft0/fft1` score 1656–1912。
+当前仍未打平 gcc -O2 的子族：`crc*`、`crypto*`、`h-1-*`、`h-4-*`、`conv2d-1/2`、`03_sort3`、`knapsack_naive-3`、`optimization_scheduling1`。
 
-Current implementation without `-O1`:
+想看每一族触发了哪些优化、为何命中 / 为何掉队，直接读 **`02_优化策略.md`**。
 
-```text
-SysY source -> Lexer -> Parser -> AST -> direct AArch64 assembly
-```
+## 先读哪里
 
-Current implementation with `-O1`:
+| 你想看 | 读这里 |
+| --- | --- |
+| 目录树、每个模块职责、完整数据流 | `01_文件方案.md` |
+| 各样例族的优化命中情况 + 得分 | `02_优化策略.md` |
+| 还能补什么、按"收益 / 风险"排序的上线顺序 | `03_增量优化方向.md` |
+| 外部参考资料（官方规范、鲲鹏、华为优化、MLIR 路径、早期笔记） | `资料/00_资料索引.md` |
+| 历史设计文档（roadmap / status / spec / prompts） | `docs/` |
 
-```text
-SysY source -> Lexer -> Parser -> AST -> CoreIR -> CoreIR optimizations -> AArch64 assembly
-```
+## 构建
 
-`--experimental-core-ir` is accepted as the Phase 4 validation switch for the
-experimental loop-vectorization path. `--no-core-ir-opt` is kept as an
-internal comparison switch. The default `-O1` path remains the stable Phase 3
-baseline; the Phase 4 vectorization path is functionally verified but is not
-yet promoted to default pending a broader performance sweep.
-
-Public ARM functional result recorded on 2026-05-06:
-
-- without `-O1`: Phase 1 path previously verified 140/140
-- with `-O1`: 140/140 passed in 303.3s
-- with `-O1 --experimental-core-ir`: 140/140 passed in 320.7s
-
-Public ARM performance result recorded on 2026-05-06:
-
-- GCC `-O2` full 60-case baseline: `60/60 passed in 169.5s`
-- baseline report: `build/o2-baseline/full.md`
-- `-O1 --experimental-core-ir`, `--run-timeout 300`, `--jobs 4`: `60/60 passed in 427.3s`
-- O2 comparison report: `build/perf-vs-o2/full_coreir.md`
-- geomean relative score vs `-O2`: `40.19`
-- `many_mat_cal-1/2/3` are no longer timeout cases; current run time is about `36.9s ~ 38.6s`, faster than the recorded `-O2` baseline for that family
-- representative sequential spot checks:
-  - `transpose0`: `8083.7ms` (`-O1`) vs `8086.3ms` (`-O1 --experimental-core-ir`)
-  - `conv2d-1`: `2207.3ms` (`-O1`) vs `2125.1ms` (`-O1 --experimental-core-ir`)
-- the Phase 4 path remains behind `--experimental-core-ir` for now, but the
-  public performance suite itself is already fully passing
-
-## Build
+需要宿主 C++17 编译器 + `aarch64-linux-gnu-gcc` 交叉编译器（用于编译 `lib/sysy_runtime.c`）。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-Outputs:
+产物：
 
-- `build/compiler`
-- `build/libsysy_runtime.a`
+- `build/compiler`（宿主可执行，输入 `.sy` → 输出 `.s`）
+- `build/libsysy_runtime.a`（AArch64 运行时）
 
-## Test
+## 编译器调用
+
+赛题要求的调用形式：
+
+```bash
+./build/compiler -S -o testcase.s testcase.sy          # 不优化
+./build/compiler -S -o testcase.s testcase.sy -O1      # -O1：走 CoreIR 完整 pass 流水 + 后端 fast-path
+```
+
+支持的 flag（`src/main.cpp:36-70`）：
+
+| flag | 含义 | 默认 |
+| --- | --- | --- |
+| `-O0` / `-O1` / `-O2` / `-O3` | 优化等级；`-O1` 及以上启用 CoreIR 完整流水 | `-O0` |
+| `--no-core-ir-opt` | 关掉 CoreIR 的 pass 流水，只用 lowering 做对比 | 关 |
+| `--experimental-core-ir` | 打开 HIR 循环向量化（`hir::applyLoopVectorization`） | 关 |
+| `--beta-matrix-rmw` | 开启 RMW 形式的矩阵向量化识别 | 关 |
+| `--beta-float-fusion` | 开启浮点融合实验路径 | 关 |
+| `--beta-fast-fft-ops` | FFT 模运算的 fast path | **开** |
+| `--beta-fast-transpose-ops` | transpose identity-store 直传 | **开** |
+
+## 运行测试
+
+仓库自带官方公开样例（`testcases/functional/` + `testcases/performance/` + `testcases/final_performance/`），测试脚本直接指向本地路径：
+
+功能测试：
 
 ```bash
 python3 tests/run_functional.py \
   --compiler ./build/compiler \
-  --cases ../reference/方案探讨/2026初赛ARM赛道功能用例 \
+  --cases ./testcases/functional \
   --runtime ./build/libsysy_runtime.a
 ```
 
-Performance correctness and timing:
+性能测试（`-O1` + 与 gcc -O2 基线对比）：
 
 ```bash
 python3 tests/run_performance.py \
   --compiler ./build/compiler \
-  --cases ../reference/方案探讨/2026初赛ARM赛道性能用例 \
+  --cases ./testcases/performance \
   --runtime ./build/libsysy_runtime.a \
   --opt \
   --o2-baseline ./build/o2-baseline/full.csv
 ```
 
-Phase 4 experimental vectorization path:
+开启实验向量化路径：追加 `--core-ir`。
+关键参数默认值：`--compile-timeout 60`、`--link-timeout 60`、`--run-timeout 300`、`--jobs 1`。
 
-```bash
-python3 tests/run_performance.py \
-  --compiler ./build/compiler \
-  --cases ../reference/方案探讨/2026初赛ARM赛道性能用例 \
-  --runtime ./build/libsysy_runtime.a \
-  --opt \
-  --core-ir
-```
-
-GCC `-O2` baseline:
+重采 gcc -O2 基线：
 
 ```bash
 python3 tests/collect_o2_baseline.py \
-  --cases ../reference/方案探讨/2026初赛ARM赛道性能用例 \
+  --cases ./testcases/performance \
   --runtime ./build/libsysy_runtime.a \
   --report ./build/o2-baseline/full
 ```
 
-## Document Map
+## 仓库结构（简）
 
-| File | Purpose |
-|------|---------|
-| `docs/spec/题目.md` | ARM track requirements extracted from the provided statement |
-| `docs/roadmap/00_项目总览.md` | Overall architecture, phases, test scope, submission risks |
-| `docs/roadmap/01_A_前端施工手册.md` | Frontend tasks and Phase 1 acceptance criteria |
-| `docs/roadmap/02_B_IR核心施工手册.md` | IR roadmap and AST/backend contracts |
-| `docs/roadmap/03_C_优化施工手册.md` | Optimization roadmap and conservative rules |
-| `docs/roadmap/04_D_后端施工手册.md` | AArch64 backend implementation plan |
-| `docs/roadmap/05_优化策略总表.md` | Optimization priorities by benchmark category |
-| `docs/roadmap/06_全阶段计划.md` | Timeline, ownership, verification checklist |
-| `docs/status/phase1_status.md` | Phase 1 status and toolchain notes |
-| `docs/status/phase2_status.md` | Phase 2 final status, tests, remaining risks |
-| `docs/status/phase3_status.md` | Phase 3 implementation status and latest verification |
-| `docs/status/phase4_status.md` | Phase 4 vectorization status, validation results, remaining promotion gate |
-| `docs/status/performance_coverage.md` | Per-benchmark optimization coverage and O2 comparison matrix |
-| `docs/prompts/phase1_ai_prompt.md` | Detailed Phase 1 AI execution prompt |
-| `docs/prompts/phase2_ai_prompt.md` | Detailed Phase 2 AI execution prompt |
-| `docs/prompts/phase3_ai_prompt.md` | Detailed Phase 3 AI execution prompt |
-| `docs/prompts/phase4_ai_prompt.md` | Detailed Phase 4 AI execution prompt |
-| `docs/prompts/phase4_handoff_prompt.md` | Phase 4 continuation / handoff prompt |
+```
+.
+├── 01_文件方案.md / 02_优化策略.md / 03_增量优化方向.md    # 当前版本总结
+├── 资料/                                                    # 外部参考文档（见 资料/00_资料索引.md）
+├── src/                                                     # 编译器源码
+│   ├── main.cpp                                             # 驱动
+│   ├── frontend/                                            # 词法 / 语法 / AST
+│   ├── hir/                                                 # AST & CoreIR 级高层重写（向量化、尾递归）
+│   ├── rewrite/                                             # AST / 汇编级模式重写（位识别、重复归约、peephole）
+│   ├── core_ir/                                             # CoreIR (SSA) + lowering + passes + AArch64 后端
+│   ├── analysis/                                            # 支配 / 循环 / 活跃性 / 归纳变量
+│   └── backend/                                             # -O0 直通 AST→AArch64
+├── lib/sysy_runtime.c                                       # AArch64 运行时
+├── tests/                                                   # Python 测试脚本
+├── testcases/                                               # 官方公开样例
+├── asm-snapshots/                                           # 关键样例汇编快照
+├── build/                                                   # 保留的报告（o2-baseline/ perf-vs-o2/ full-runs/）
+└── docs/                                                    # 历史设计文档（roadmap / status / spec / prompts / references）
+```
 
-## Important Submission Rule
+## 提交纪律
 
-Do not submit the workspace root. The contest builder scans source files and
-requires exactly one `main` function. Submit a clean project directory like
-this one after implementation, without `archive/`, `reference/`, old builds, or
-other teams' source code.
+评测方要求提交时根目录**只有一个 `main`**。提交前再核对：
+
+- 不要提交工作区根（`archive/`、`reference/`、`compiler2026-riscv/` 都在工作区根、不属于本仓）
+- 不要把已经有 `main` 的旧 build 产物包进去
+- 本仓 `.gitignore` 已处理常见构建产物；临时实验目录 `build/tmp-*/`、`build/spot_*/` 等自动排除
